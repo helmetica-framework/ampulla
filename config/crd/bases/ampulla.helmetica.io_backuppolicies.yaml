@@ -70,6 +70,15 @@ spec:
                   controller's default; without either, the policy fails rather than being backed up
                   somewhere arbitrary.
                 type: string
+              existingBucketName:
+                description: |-
+                  ExistingBucketName binds this policy to a Bucket that already exists instead
+                  of provisioning one. Use it to resume from a retained bucket. The Bucket must
+                  reference this policy's BucketClaim in .spec.bucketClaimRef.
+
+                  Admin only. Reagent charts must never render this field. It is set by hand for
+                  a recovery, not exposed as a chart value.
+                type: string
               mode:
                 default: Schedule
                 description: Mode selects who takes the backups.
