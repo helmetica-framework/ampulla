@@ -37,6 +37,7 @@ var testDefaults = backup.Defaults{
 		Prune:  "0 3 * * 0",
 		Check:  "0 4 * * 0",
 	},
+	DeletionRetention: 7 * 24 * time.Hour,
 }
 
 // TestBackupPolicy walks a policy through the whole lifecycle: COSI provisioning the
@@ -254,6 +255,20 @@ func touch(t *testing.T, c client.Client, policy *ampullav1.BackupPolicy) {
 func provisionBucket(t *testing.T, c client.Client, claim *cosiv1alpha2.BucketClaim, bucketName string) {
 	t.Helper()
 
+	require.NoError(t, client.IgnoreAlreadyExists(c.Create(t.Context(), &cosiv1alpha2.Bucket{
+		ObjectMeta: metav1.ObjectMeta{Name: bucketName},
+		Spec: cosiv1alpha2.BucketSpec{
+			DriverName:     "test.ampulla.helmetica.io",
+			DeletionPolicy: cosiv1alpha2.BucketDeletionPolicyRetain,
+			Protocols:      []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3},
+			BucketClaimRef: cosiv1alpha2.BucketClaimReference{
+				Name:      claim.Name,
+				Namespace: claim.Namespace,
+				UID:       claim.UID,
+			},
+		},
+	})))
+
 	claim.Status.BoundBucketName = bucketName
 	claim.Status.Protocols = []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3}
 	claim.Status.ReadyToUse = ptr.To(true)
@@ -355,4 +370,123 @@ func readyBucket(t *testing.T, c client.Client, ns string, names backup.Names) {
 		assert.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: names.BucketAccess}, access))
 	}, eventually, tick)
 	grantAccess(t, c, access, names.CredentialsSecret, ns)
+}
+
+// TestBackupPolicy_ProtectsBucket covers the promise that makes retention work: the
+// Bucket outlives the claim even when the class says Delete.
+func TestBackupPolicy_ProtectsBucket(t *testing.T) {
+	c := setup(t, testDefaults)
+	ctx := t.Context()
+
+	ns := testutil.TmpNamespace(t, c)
+	policy := newPolicy(ns, "orders", ampullav1.BackupPolicySpec{})
+	require.NoError(t, c.Create(ctx, policy))
+
+	names := backup.NamesFor("orders")
+	claim := &cosiv1alpha2.BucketClaim{}
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		assert.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: names.BucketClaim}, claim))
+	}, eventually, tick)
+
+	bucket := &cosiv1alpha2.Bucket{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "bucket-8f2a",
+			Labels: map[string]string{"cosi": "owned"},
+		},
+		Spec: cosiv1alpha2.BucketSpec{
+			DriverName:     "test.ampulla.helmetica.io",
+			DeletionPolicy: cosiv1alpha2.BucketDeletionPolicyDelete,
+			Protocols:      []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3},
+			BucketClaimRef: cosiv1alpha2.BucketClaimReference{
+				Name:      claim.Name,
+				Namespace: claim.Namespace,
+				UID:       claim.UID,
+			},
+		},
+	}
+	require.NoError(t, c.Create(ctx, bucket))
+	provisionBucket(t, c, claim, "bucket-8f2a")
+
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		current := &cosiv1alpha2.Bucket{}
+		if !assert.NoError(t, c.Get(ctx, client.ObjectKey{Name: "bucket-8f2a"}, current)) {
+			return
+		}
+		assert.Equal(t, cosiv1alpha2.BucketDeletionPolicyRetain, current.Spec.DeletionPolicy)
+		assert.Equal(t, "true", current.Labels[backup.RetentionLabel])
+		assert.Equal(t, "owned", current.Labels["cosi"], "the apply only owns ampulla's label")
+	}, eventually, tick, "the bucket is protected before it can be deleted")
+}
+
+// TestBackupPolicy_ExistingBucketRequiresPassword covers the failure that would
+// otherwise destroy the value of a retained bucket: a fresh repository password.
+func TestBackupPolicy_ExistingBucketRequiresPassword(t *testing.T) {
+	c := setup(t, testDefaults)
+	ctx := t.Context()
+
+	ns := testutil.TmpNamespace(t, c)
+	names := backup.NamesFor("orders")
+	require.NoError(t, c.Create(ctx, &cosiv1alpha2.Bucket{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders-backup-restored"},
+		Spec: cosiv1alpha2.BucketSpec{
+			DriverName:       "test.ampulla.helmetica.io",
+			DeletionPolicy:   cosiv1alpha2.BucketDeletionPolicyRetain,
+			Protocols:        []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3},
+			ExistingBucketID: "bucket-old",
+			BucketClaimRef: cosiv1alpha2.BucketClaimReference{
+				Name:      names.BucketClaim,
+				Namespace: ns,
+			},
+		},
+	}))
+
+	policy := newPolicy(ns, "orders", ampullav1.BackupPolicySpec{
+		ExistingBucketName: "orders-backup-restored",
+	})
+	require.NoError(t, c.Create(ctx, policy))
+
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		current := &ampullav1.BackupPolicy{}
+		assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(policy), current))
+		assert.Equal(t, ampullav1.BackupPolicyPhaseFailed, current.Status.Phase)
+		assert.Contains(t, current.Status.Message, "restore it from the cluster backup")
+	}, eventually, tick)
+}
+
+// TestBackupPolicy_ExistingBucketBucketOnlyNeedsNoPassword covers the other side of the
+// password gate: a service that backs itself up has no ampulla restic repository.
+func TestBackupPolicy_ExistingBucketBucketOnlyNeedsNoPassword(t *testing.T) {
+	c := setup(t, testDefaults)
+	ctx := t.Context()
+
+	ns := testutil.TmpNamespace(t, c)
+	names := backup.NamesFor("orders")
+	require.NoError(t, c.Create(ctx, &cosiv1alpha2.Bucket{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders-backup-restored"},
+		Spec: cosiv1alpha2.BucketSpec{
+			DriverName:       "test.ampulla.helmetica.io",
+			DeletionPolicy:   cosiv1alpha2.BucketDeletionPolicyRetain,
+			Protocols:        []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3},
+			ExistingBucketID: "bucket-old",
+			BucketClaimRef: cosiv1alpha2.BucketClaimReference{
+				Name:      names.BucketClaim,
+				Namespace: ns,
+			},
+		},
+	}))
+
+	policy := newPolicy(ns, "orders", ampullav1.BackupPolicySpec{
+		Mode:               ampullav1.ModeBucketOnly,
+		ExistingBucketName: "orders-backup-restored",
+	})
+	require.NoError(t, c.Create(ctx, policy))
+
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		current := &ampullav1.BackupPolicy{}
+		if !assert.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(policy), current)) {
+			return
+		}
+		assert.Equal(t, ampullav1.BackupPolicyPhasePending, current.Status.Phase)
+		assert.NotContains(t, current.Status.Message, "repository password")
+	}, eventually, tick)
 }

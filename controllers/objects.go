@@ -7,6 +7,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	cosiv1alpha2 "sigs.k8s.io/container-object-storage-interface/client/apis/objectstorage/v1alpha2"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	ampullav1 "github.com/helmetica-framework/ampulla/api/v1"
@@ -73,11 +74,34 @@ func controllerRef(policy *ampullav1.BackupPolicy, scheme *runtime.Scheme) (map[
 func bucketClaimFor(policy *ampullav1.BackupPolicy, owner map[string]any, names backup.Names, cfg backup.Config) *unstructured.Unstructured {
 	claim := objectFor(policy, owner, cosiAPIVersion, "BucketClaim", names.BucketClaim)
 
-	claim.Object["spec"] = map[string]any{
-		"bucketClassName": cfg.BucketClassName,
-		"protocols":       []any{protocolS3},
+	spec := map[string]any{"protocols": []any{protocolS3}}
+	if cfg.ExistingBucketName != "" {
+		spec["existingBucketName"] = cfg.ExistingBucketName
+	} else {
+		spec["bucketClassName"] = cfg.BucketClassName
 	}
+	claim.Object["spec"] = spec
 	return claim
+}
+
+// bucketProtectionFor is the apply configuration that keeps a COSI bucket alive after its
+// policy is gone. It sets only the two fields ampulla owns on a bucket it did not create:
+// the deletion policy and the retention label. Labels are granular maps, so COSI's own
+// metadata is left alone. The delete-after annotation belongs to the janitor.
+func bucketProtectionFor(name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": cosiAPIVersion,
+		"kind":       "Bucket",
+		"metadata": map[string]any{
+			"name": name,
+			"labels": map[string]any{
+				backup.RetentionLabel: "true",
+			},
+		},
+		"spec": map[string]any{
+			"deletionPolicy": string(cosiv1alpha2.BucketDeletionPolicyRetain),
+		},
+	}}
 }
 
 // bucketAccessFor asks for one key pair on the policy's bucket. A BucketAccess can cover

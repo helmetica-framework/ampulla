@@ -73,3 +73,13 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - objectstorage.k8s.io
+  resources:
+  - buckets
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
