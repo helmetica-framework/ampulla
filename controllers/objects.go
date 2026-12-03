@@ -104,6 +104,46 @@ func bucketProtectionFor(name string) *unstructured.Unstructured {
 	}}
 }
 
+// bucketDeadlineFor sets the delete-after annotation on the bucket.
+func bucketDeadlineFor(name, deadline string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": cosiAPIVersion,
+		"kind":       "Bucket",
+		"metadata": map[string]any{
+			"name": name,
+			"annotations": map[string]string{
+				backup.DeleteAfterAnnotation: deadline,
+			},
+		},
+	}}
+}
+
+// bucketClearDeadlineFor clears the delete-after annotation. SSA deletes it because
+// deadlineOwner set it; the apply carries only the name on purpose.
+func bucketClearDeadlineFor(name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": cosiAPIVersion,
+		"kind":       "Bucket",
+		"metadata": map[string]any{
+			"name": name,
+		},
+	}}
+}
+
+// bucketPolicyFor patches a bucket's deletion policy to Delete.
+func bucketPolicyFor(name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": cosiAPIVersion,
+		"kind":       "Bucket",
+		"metadata": map[string]any{
+			"name": name,
+		},
+		"spec": map[string]any{
+			"deletionPolicy": string(cosiv1alpha2.BucketDeletionPolicyDelete),
+		},
+	}}
+}
+
 // bucketAccessFor asks for one key pair on the policy's bucket. A BucketAccess can cover
 // several claims; ampulla never needs that, because one policy owns exactly one bucket.
 func bucketAccessFor(policy *ampullav1.BackupPolicy, owner map[string]any, names backup.Names, cfg backup.Config) *unstructured.Unstructured {

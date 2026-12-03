@@ -167,6 +167,18 @@ func runController(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("unable to create BackupTemplate controller: %w", err)
 	}
 
+	rm := controllers.RetentionManager{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("bucket-retention-controller"),
+		Log:       mgr.GetLogger().WithName("bucket-retention"),
+		Retention: defaults.DeletionRetention,
+	}
+
+	if err := rm.SetupWithManager("bucket-retention", mgr); err != nil {
+		return fmt.Errorf("unable to create bucket retention controller: %w", err)
+	}
+
 	if metricsCertWatcher != nil {
 		cmd.Println("Adding metrics certificate watcher to manager")
 		if err := mgr.Add(metricsCertWatcher); err != nil {
