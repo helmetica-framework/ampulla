@@ -78,6 +78,7 @@ rules:
   resources:
   - buckets
   verbs:
+  - delete
   - get
   - list
   - patch
