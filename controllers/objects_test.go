@@ -145,3 +145,92 @@ func TestBucketClaimAndAccessFor(t *testing.T) {
 		AccessSecretName: names.CredentialsSecret,
 	}}, access.Spec.BucketClaims, "one policy, one bucket, one key pair")
 }
+
+func TestBucketClaimForExistingBucket(t *testing.T) {
+	names := backup.NamesFor("orders")
+	cfg := backup.Config{ExistingBucketName: "orders-backup-restored"}
+
+	claim := decode[cosiv1alpha2.BucketClaim](t, bucketClaimFor(testPolicy(), testOwner(), names, cfg))
+
+	assert.Equal(t, "orders-backup-restored", claim.Spec.ExistingBucketName)
+	assert.Empty(t, claim.Spec.BucketClassName, "COSI allows exactly one of the two")
+	assert.Equal(t, []cosiv1alpha2.ObjectProtocol{cosiv1alpha2.ObjectProtocolS3}, claim.Spec.Protocols)
+}
+
+func claimWith(class, existing string) *cosiv1alpha2.BucketClaim {
+	return &cosiv1alpha2.BucketClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "orders", Name: "orders-backup"},
+		Spec: cosiv1alpha2.BucketClaimSpec{
+			BucketClassName:    class,
+			ExistingBucketName: existing,
+		},
+	}
+}
+
+func TestBindingMismatch(t *testing.T) {
+	tests := []struct {
+		name    string
+		claim   *cosiv1alpha2.BucketClaim
+		cfg     backup.Config
+		wantErr string
+	}{
+		{
+			name:  "the claim already uses the same class",
+			claim: claimWith("garage", ""),
+			cfg:   backup.Config{BucketClassName: "garage"},
+		},
+		{
+			name:    "the policy asks for another class",
+			claim:   claimWith("garage", ""),
+			cfg:     backup.Config{BucketClassName: "cloudscale"},
+			wantErr: "was created with BucketClass",
+		},
+		{
+			name:    "the policy asks for an existing bucket but the claim has a class",
+			claim:   claimWith("garage", ""),
+			cfg:     backup.Config{ExistingBucketName: "orders-backup-restored"},
+			wantErr: "cannot be added",
+		},
+		{
+			name:  "the claim is already bound to the same existing bucket",
+			claim: claimWith("", "orders-backup-restored"),
+			cfg:   backup.Config{ExistingBucketName: "orders-backup-restored"},
+		},
+		{
+			name:    "the claim is bound to another existing bucket",
+			claim:   claimWith("", "orders-backup-restored-a"),
+			cfg:     backup.Config{ExistingBucketName: "orders-backup-restored-b"},
+			wantErr: "is bound to existing Bucket",
+		},
+		{
+			name:    "the policy asks for a new bucket but the claim is static",
+			claim:   claimWith("", "orders-backup-restored"),
+			cfg:     backup.Config{BucketClassName: "garage"},
+			wantErr: "asks for a new bucket",
+		},
+		{
+			name:    "the claim sets both bindings",
+			claim:   claimWith("garage", "orders-backup-restored"),
+			cfg:     backup.Config{BucketClassName: "garage"},
+			wantErr: "sets both",
+		},
+		{
+			name:    "the claim sets neither binding",
+			claim:   claimWith("", ""),
+			cfg:     backup.Config{BucketClassName: "garage"},
+			wantErr: "sets neither",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := bindingMismatch(tt.claim, tt.cfg)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Contains(t, err.Error(), "orders/orders-backup", "the message names the claim")
+		})
+	}
+}
