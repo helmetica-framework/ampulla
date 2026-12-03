@@ -8,6 +8,7 @@
 
 .How-tos
 * xref:how-tos/install.adoc[Install]
+* xref:how-tos/restore-after-deletion.adoc[Restore after deletion]
 * xref:how-tos/try-on-athanor.adoc[Try it on athanor]
 * xref:how-tos/develop.adoc[Develop]
 

@@ -11,8 +11,9 @@ metadata:
   name: backups
 spec:
   driverName: garage.rajsingh.info
-  # Retain keeps the bucket when the BucketClaim goes away. For backups that is the safer
-  # default: a bucket outlives the instance whose data it holds.
+  # A Delete class is fine: ampulla patches each bucket it provisions to Retain, and
+  # labels it so the janitor can delete it after the retention period. The bucket still
+  # outlives the instance whose data it holds.
   deletionPolicy: Retain
   parameters:
     clusterRef: garage

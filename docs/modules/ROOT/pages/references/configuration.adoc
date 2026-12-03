@@ -31,6 +31,10 @@ These apply to every `BackupPolicy` that leaves the setting empty.
 |`@weekly-random`
 |The K8up schedule the restic repository is checked on. Empty disables checks.
 
+|`--default-deletion-retention`
+|`168h`
+|How long a policy's bucket and backups outlive the policy. Default 7 days.
+
 |`--template-service-account`
 |`instance-admin`
 |The ServiceAccount impersonated in a `BackupTemplate`'s namespace to write the rendered object. Ampulla's ClusterRole only allows impersonating `instance-admin`.

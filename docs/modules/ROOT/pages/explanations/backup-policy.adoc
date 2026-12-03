@@ -40,12 +40,21 @@ overrides one of them:
 
 |`bucketClassName`
 |`--default-bucket-class`
-|Which object storage the backups land in
+|Which object storage the backups land in. Not used when `existingBucketName` is set
 
 |`bucketAccessClassName`
 |`--default-bucket-access-class`
 |Which COSI BucketAccessClass mints the credentials
+
+|`existingBucketName`
+|
+|Bind to a `Bucket` that already exists, instead of provisioning one. Used to resume from a retained bucket. Admin only: the reagent charts never render it
 |===
+
+NOTE: Deleting a policy or its namespace deletes the claim, the credentials, and the restic
+password. The bucket stays, if it contains the retention label, until the janitor deletes it
+at the deadline. See xref:how-tos/restore-after-deletion.adoc[Restore after deletion] for the
+way back.
 
 The `-random` schedules are k8up's: they spread the jobs of every service in the cluster
 over the window instead of starting every backup in the same minute.
