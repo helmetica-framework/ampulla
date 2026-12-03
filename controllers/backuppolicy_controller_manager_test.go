@@ -196,6 +196,15 @@ func setup(t *testing.T, defaults backup.Defaults) client.Client {
 	}
 	require.NoError(t, btm.SetupWithManager("backuptemplate-"+t.Name(), mgr))
 
+	rm := controllers.RetentionManager{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("bucket-retention-controller"),
+		Log:       mgr.GetLogger().WithName("bucket-retention"),
+		Retention: defaults.DeletionRetention,
+	}
+	require.NoError(t, rm.SetupWithManager("bucket-retention-"+t.Name(), mgr))
+
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan struct{})
 	go func() {

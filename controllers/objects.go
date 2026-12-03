@@ -3,6 +3,7 @@ package controllers
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -84,24 +85,56 @@ func bucketClaimFor(policy *ampullav1.BackupPolicy, owner map[string]any, names 
 	return claim
 }
 
+// bucketFor is the shell of every Bucket apply configuration. The policy manager owns
+// Retain and the retention label; the janitor owns the deadline and the final Delete.
+// Each caller adds only the fields it owns.
+func bucketFor(name string, metadata, spec map[string]any) *unstructured.Unstructured {
+	meta := map[string]any{"name": name}
+	maps.Copy(meta, metadata)
+
+	object := map[string]any{
+		"apiVersion": cosiAPIVersion,
+		"kind":       "Bucket",
+		"metadata":   meta,
+	}
+	if spec != nil {
+		object["spec"] = spec
+	}
+	return &unstructured.Unstructured{Object: object}
+}
+
 // bucketProtectionFor is the apply configuration that keeps a COSI bucket alive after its
 // policy is gone. It sets only the two fields ampulla owns on a bucket it did not create:
 // the deletion policy and the retention label. Labels are granular maps, so COSI's own
 // metadata is left alone. The delete-after annotation belongs to the janitor.
 func bucketProtectionFor(name string) *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": cosiAPIVersion,
-		"kind":       "Bucket",
-		"metadata": map[string]any{
-			"name": name,
-			"labels": map[string]any{
-				backup.RetentionLabel: "true",
-			},
-		},
-		"spec": map[string]any{
-			"deletionPolicy": string(cosiv1alpha2.BucketDeletionPolicyRetain),
-		},
-	}}
+	return bucketFor(
+		name,
+		map[string]any{"labels": map[string]any{backup.RetentionLabel: "true"}},
+		map[string]any{"deletionPolicy": string(cosiv1alpha2.BucketDeletionPolicyRetain)},
+	)
+}
+
+// bucketDeadlineFor sets the delete-after annotation on the bucket.
+func bucketDeadlineFor(name, deadline string) *unstructured.Unstructured {
+	return bucketFor(
+		name,
+		map[string]any{"annotations": map[string]string{backup.DeleteAfterAnnotation: deadline}},
+		nil,
+	)
+}
+
+// bucketClearDeadlineFor clears the delete-after annotation. SSA deletes it because
+// deadlineOwner set it.
+func bucketClearDeadlineFor(name string) *unstructured.Unstructured {
+	return bucketFor(name, nil, nil)
+}
+
+// bucketPolicyFor patches a bucket's deletion policy to Delete.
+func bucketPolicyFor(name string) *unstructured.Unstructured {
+	return bucketFor(name, nil, map[string]any{
+		"deletionPolicy": string(cosiv1alpha2.BucketDeletionPolicyDelete),
+	})
 }
 
 // bucketAccessFor asks for one key pair on the policy's bucket. A BucketAccess can cover
