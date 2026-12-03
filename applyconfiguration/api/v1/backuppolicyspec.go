@@ -28,6 +28,13 @@ type BackupPolicySpecApplyConfiguration struct {
 	// Retention is how many backups survive a prune. All zero takes the controller's
 	// default retention. Mode Schedule only.
 	Retention *RetentionApplyConfiguration `json:"retention,omitempty"`
+	// ExistingBucketName binds this policy to a Bucket that already exists instead
+	// of provisioning one. Use it to resume from a retained bucket. The Bucket must
+	// reference this policy's BucketClaim in .spec.bucketClaimRef.
+	//
+	// Admin only. Reagent charts must never render this field. It is set by hand for
+	// a recovery, not exposed as a chart value.
+	ExistingBucketName *string `json:"existingBucketName,omitempty"`
 }
 
 // BackupPolicySpecApplyConfiguration constructs a declarative configuration of the BackupPolicySpec type for use with
@@ -73,5 +80,13 @@ func (b *BackupPolicySpecApplyConfiguration) WithBucketAccessClassName(value str
 // If called multiple times, the Retention field is set to the value of the last call.
 func (b *BackupPolicySpecApplyConfiguration) WithRetention(value *RetentionApplyConfiguration) *BackupPolicySpecApplyConfiguration {
 	b.Retention = value
+	return b
+}
+
+// WithExistingBucketName sets the ExistingBucketName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExistingBucketName field is set to the value of the last call.
+func (b *BackupPolicySpecApplyConfiguration) WithExistingBucketName(value string) *BackupPolicySpecApplyConfiguration {
+	b.ExistingBucketName = &value
 	return b
 }
