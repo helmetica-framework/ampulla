@@ -56,6 +56,14 @@ type BackupPolicySpec struct {
 	// default retention. Mode Schedule only.
 	// +optional
 	Retention Retention `json:"retention,omitempty"`
+	// ExistingBucketName binds this policy to a Bucket that already exists instead
+	// of provisioning one. Use it to resume from a retained bucket. The Bucket must
+	// reference this policy's BucketClaim in .spec.bucketClaimRef.
+	//
+	// Admin only. Reagent charts must never render this field. It is set by hand for
+	// a recovery, not exposed as a chart value.
+	// +optional
+	ExistingBucketName string `json:"existingBucketName,omitempty"`
 }
 
 // ScheduleSpec is when the k8up jobs run. Every field is a cron expression or one of
