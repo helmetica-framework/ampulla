@@ -194,28 +194,23 @@ func (r *RetentionManager) SetupWithManager(name string, mgr ctrl.Manager) error
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		For(&cosiv1alpha2.Bucket{}).
-		Watches(&cosiv1alpha2.BucketClaim{}, handler.EnqueueRequestsFromMapFunc(r.bucketsForClaim)).
+		Watches(&cosiv1alpha2.BucketClaim{}, handler.TypedEnqueueRequestsFromMapFunc(r.bucketsForClaim)).
 		Complete(r)
 }
 
 // bucketsForClaim maps a claim change to the retained buckets that reference it. The
 // Bucket cache holds only labelled buckets, so the list is already the janitor's set.
-func (r *RetentionManager) bucketsForClaim(ctx context.Context, obj client.Object) []reconcile.Request {
-	claim, ok := obj.(*cosiv1alpha2.BucketClaim)
-	if !ok {
-		return nil
-	}
-
+func (r *RetentionManager) bucketsForClaim(ctx context.Context, claim client.Object) []reconcile.Request {
 	buckets := &cosiv1alpha2.BucketList{}
 	if err := r.List(ctx, buckets); err != nil {
-		r.Log.Error(err, "listing buckets for a claim change", "bucketClaim", claim.Name)
+		r.Log.Error(err, "listing buckets for a claim change", "bucketClaim", claim.GetName())
 		return nil
 	}
 
 	var requests []reconcile.Request
 	for _, bucket := range buckets.Items {
 		ref := bucket.Spec.BucketClaimRef
-		if ref.Name == claim.Name && ref.Namespace == claim.Namespace {
+		if ref.Name == claim.GetName() && ref.Namespace == claim.GetNamespace() {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: client.ObjectKey{Name: bucket.Name},
 			})
