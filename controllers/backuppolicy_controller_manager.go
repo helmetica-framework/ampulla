@@ -51,6 +51,10 @@ const (
 	// credentialsRetry is the window in which COSI writes the credentials secret after it
 	// reports the access as ready. Nothing else wakes the controller for it.
 	credentialsRetry = 10 * time.Second
+
+	// bucketRetry is the window in which COSI creates the intermediate Bucket after the
+	// claim reports it is bound. The claim watch has already fired.
+	bucketRetry = 5 * time.Second
 )
 
 // The API versions of the objects ampulla applies. They are strings because these are
@@ -88,6 +92,7 @@ type phase struct {
 // +kubebuilder:rbac:groups=ampulla.helmetica.io,resources=backuppolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=objectstorage.k8s.io,resources=bucketclaims;bucketaccesses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=objectstorage.k8s.io,resources=buckets,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=k8up.io,resources=schedules,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 
@@ -182,6 +187,19 @@ func (r *BackupPolicyManager) desiredPhase(ctx context.Context, log logr.Logger,
 
 	names := backup.NamesFor(policy.Name)
 
+	if cfg.ExistingBucketName != "" && cfg.Mode == ampullav1.ModeSchedule {
+		if err := r.requireRepositoryPassword(ctx, policy.Namespace, names); err != nil {
+			return phase{Phase: ampullav1.BackupPolicyPhaseFailed, Message: err.Error()}, nil
+		}
+	}
+
+	existing := &cosiv1alpha2.BucketClaim{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: policy.Namespace, Name: names.BucketClaim}, existing); err == nil {
+		if err := bindingMismatch(existing, cfg); err != nil {
+			return phase{Phase: ampullav1.BackupPolicyPhaseFailed, Message: err.Error()}, nil
+		}
+	}
+
 	// One owner reference for every object below: they are all the policy's, and it is the
 	// only thing that keeps them from outliving it.
 	owner, err := controllerRef(policy, r.Scheme)
@@ -195,6 +213,13 @@ func (r *BackupPolicyManager) desiredPhase(ctx context.Context, log logr.Logger,
 	}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: policy.Namespace, Name: names.BucketClaim}, claim); err != nil {
 		return phase{}, fmt.Errorf("reading back bucket claim: %w", err)
+	}
+	if claim.Status.BoundBucketName != "" {
+		if p, err := r.protectBucket(ctx, log, policy, names, claim); err != nil {
+			return phase{}, err
+		} else if p != nil {
+			return *p, nil
+		}
 	}
 	if !ptr.Deref(claim.Status.ReadyToUse, false) {
 		log.V(1).Info("waiting for COSI to provision the bucket", "bucketClaim", claim.Name)
@@ -372,4 +397,119 @@ func (r *BackupPolicyManager) SetupWithManager(name string, mgr ctrl.Manager) er
 		Owns(&cosiv1alpha2.BucketAccess{}).
 		Owns(&k8upv1.Schedule{}).
 		Complete(r)
+}
+
+// requireRepositoryPassword checks that the restic password exists before an imported
+// bucket is used. A restored Secret carries none of ampulla's labels, so read past the
+// cache.
+func (r *BackupPolicyManager) requireRepositoryPassword(ctx context.Context, namespace string, names backup.Names) error {
+	secret := &corev1.Secret{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: names.RepositorySecret}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("repository password secret %s/%s is missing: restore it from the cluster backup before resuming", namespace, names.RepositorySecret)
+		}
+		return err
+	}
+	if len(secret.Data[repoPasswordKey]) == 0 {
+		return fmt.Errorf("repository password secret %s/%s has no %q key", namespace, names.RepositorySecret, repoPasswordKey)
+	}
+	return nil
+}
+
+// bindingMismatch rejects a claim that already exists with a different binding shape.
+// COSI makes bucketClassName and existingBucketName immutable, so the only fix is a new
+// claim.
+func bindingMismatch(existing *cosiv1alpha2.BucketClaim, cfg backup.Config) error {
+	name := existing.Namespace + "/" + existing.Name
+
+	if existing.Spec.BucketClassName != "" && existing.Spec.ExistingBucketName != "" {
+		return fmt.Errorf("BucketClaim %s sets both bucketClassName and existingBucketName", name)
+	}
+	if existing.Spec.BucketClassName == "" && existing.Spec.ExistingBucketName == "" {
+		return fmt.Errorf("BucketClaim %s sets neither bucketClassName nor existingBucketName", name)
+	}
+
+	if cfg.ExistingBucketName != "" {
+		if existing.Spec.BucketClassName != "" {
+			return fmt.Errorf(
+				"BucketClaim %s was created with BucketClass %q; .spec.existingBucketName cannot be added to it",
+				name, existing.Spec.BucketClassName,
+			)
+		}
+		if existing.Spec.ExistingBucketName != cfg.ExistingBucketName {
+			return fmt.Errorf(
+				"BucketClaim %s is bound to existing Bucket %q; this policy asks for %q",
+				name, existing.Spec.ExistingBucketName, cfg.ExistingBucketName,
+			)
+		}
+		return nil
+	}
+
+	if existing.Spec.ExistingBucketName != "" {
+		return fmt.Errorf(
+			"BucketClaim %s is bound to existing Bucket %q; this policy asks for a new bucket",
+			name, existing.Spec.ExistingBucketName,
+		)
+	}
+	if existing.Spec.BucketClassName != cfg.BucketClassName {
+		return fmt.Errorf(
+			"BucketClaim %s was created with BucketClass %q; this policy asks for %q",
+			name, existing.Spec.BucketClassName, cfg.BucketClassName,
+		)
+	}
+	return nil
+}
+
+// protectBucket keeps the COSI bucket alive after its policy is gone. It reads the Bucket
+// through the API reader because COSI creates it without ampulla's label, then applies only
+// the fields ampulla owns: Retain, the retention label, and no deadline.
+func (r *BackupPolicyManager) protectBucket(
+	ctx context.Context,
+	log logr.Logger,
+	policy *ampullav1.BackupPolicy,
+	names backup.Names,
+	claim *cosiv1alpha2.BucketClaim,
+) (*phase, error) {
+	if r.Defaults.DeletionRetention <= 0 {
+		return nil, nil
+	}
+
+	bucket := &cosiv1alpha2.Bucket{}
+	// A COSI created bucket isn't labelled yet, so it's also not yet cached.
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: claim.Status.BoundBucketName}, bucket); err != nil {
+		if apierrors.IsNotFound(err) {
+			return &phase{
+				Phase:   ampullav1.BackupPolicyPhasePending,
+				Message: "waiting for the bucket to exist",
+				Requeue: bucketRetry,
+			}, nil
+		}
+		return nil, fmt.Errorf("reading bucket %s: %w", claim.Status.BoundBucketName, err)
+	}
+
+	ref := bucket.Spec.BucketClaimRef
+	if ref.Name != names.BucketClaim || ref.Namespace != policy.Namespace {
+		return &phase{
+			Phase: ampullav1.BackupPolicyPhaseFailed,
+			Message: fmt.Sprintf(
+				"Bucket %s belongs to BucketClaim %s/%s, not %s/%s",
+				bucket.Name, ref.Namespace, ref.Name, policy.Namespace, names.BucketClaim,
+			),
+		}, nil
+	}
+	if ref.UID != "" && string(ref.UID) != string(claim.UID) {
+		return &phase{
+			Phase:   ampullav1.BackupPolicyPhaseFailed,
+			Message: fmt.Sprintf("Bucket %s is bound to another BucketClaim", bucket.Name),
+		}, nil
+	}
+
+	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(bucketProtectionFor(bucket.Name)), fieldOwner, client.ForceOwnership); err != nil {
+		return nil, fmt.Errorf("protecting bucket %s: %w", bucket.Name, err)
+	}
+
+	if bucket.Spec.DeletionPolicy != cosiv1alpha2.BucketDeletionPolicyRetain {
+		log.Info("protected bucket from deletion", "bucket", bucket.Name, "previousDeletionPolicy", bucket.Spec.DeletionPolicy)
+	}
+	return nil, nil
 }

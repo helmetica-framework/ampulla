@@ -1,0 +1,237 @@
+= Restore after deletion
+
+Deleting a `BackupPolicy`, or the namespace that holds it, deletes the claim, the
+credentials, and the restic password. The bucket survives for a while, but nothing can read
+it until an admin reattaches it or copies the backups into a new bucket. This page
+explains what survives and the manual way back.
+
+== What survives
+
+The bucket and the objects in it. Ampulla patches every bucket it provisions to
+`deletionPolicy: Retain` and labels it `ampulla.helmetica.io/deletion-retention`. The
+credentials and the restic repository password do not survive: COSI revokes the key when the
+`BucketAccess` is deleted, and the password Secret goes with the namespace.
+
+The restic password is the part that matters. A new password makes every snapshot in the
+bucket unreadable, so it must come from the cluster backup, not from a fresh reconcile.
+
+== The clock
+
+When the claim is gone, the janitor stamps `ampulla.helmetica.io/delete-after` on the
+labelled bucket. The deadline is 7 days after that reconcile by default, and
+`--default-deletion-retention` changes it for the cluster. At the deadline the janitor sets
+`spec.deletionPolicy: Delete` and deletes the `Bucket` object. The driver decides what
+happens to the objects.
+
+Remove the label to stop the clock:
+
+[source,console]
+----
+kubectl label bucket <bucket> ampulla.helmetica.io/deletion-retention-
+----
+
+An unlabelled bucket is never touched by the janitor.
+
+== The way back
+
+COSI v1alpha2 cannot rebind a retained `Bucket` to a new claim. The recovery replaces the
+`Bucket` object with one that imports the same backend, then points a new claim at it
+through `spec.existingBucketName`. It is manual, and it has a deadline: once the janitor
+deletes the bucket the objects are the driver's business.
+
+This path needs a driver that implements `DriverGetBucket`. `aludel-cloudscale` does. The
+garage driver does not. If the driver cannot import a bucket, use <<copy-path,the copy path>>
+instead.
+
+Restoring the claim from a cluster backup does not reattach it. The restored claim gets a
+new UID, the dynamic bucket name changes, and COSI refuses to bind the old `Bucket` to the
+new claim.
+
+NOTE: Ampulla never copies a repository password out of the namespace. The cluster backup is
+the source of truth for it.
+
+. Find the retained bucket before the deadline, and note the claim reference and the backend
+  bucket ID:
+
++
+[source,console]
+----
+kubectl get buckets.objectstorage.k8s.io -l ampulla.helmetica.io/deletion-retention
+kubectl get bucket <bucket> -o jsonpath='{.spec.bucketClaimRef}'
+kubectl get bucket <bucket> -o jsonpath='{.status.bucketID}'
+----
+
+. Stop the clock:
+
++
+[source,console]
+----
+kubectl label bucket <bucket> ampulla.helmetica.io/deletion-retention-
+----
+
+. Restore the repository password Secret from the cluster backup into the instance
+  namespace. Name it `<instance>-backup-repository` with the key `password`. Do this before
+  the policy first reconciles.
+
++
+NOTE: Steps 3 to 6 must all be in place before the policy reconciles. To avoid the race, stop
+the controller first. Scale the ampulla deployment to `0`, do steps 3 to 6, then scale it
+back:
+
++
+[source,console]
+----
+kubectl -n <ampulla namespace> scale deployment ampulla-controller-manager --replicas=0
+# do steps 3 to 6
+kubectl -n <ampulla namespace> scale deployment ampulla-controller-manager --replicas=1
+----
+
+. Remove the old `Bucket` object without touching the backend. The sidecar refuses to delete
+  a `Retain` bucket, so remove the finalizer first. Do this only after step 1:
+
++
+[source,console]
+----
+kubectl patch bucket <bucket> --type=merge -p '{"metadata":{"finalizers":null}}'
+kubectl delete bucket <bucket> --wait=false
+----
+
+. Create a new `Bucket` that imports the backend and points at the new claim:
+
++
+[source,yaml]
+----
+apiVersion: objectstorage.k8s.io/v1alpha2
+kind: Bucket
+metadata:
+  name: <instance>-backup-restored
+spec:
+  driverName: <same as the old Bucket>
+  deletionPolicy: Retain
+  parameters: <same as the old Bucket>
+  protocols: [S3]
+  existingBucketID: <status.bucketID from step 1>
+  bucketClaimRef:
+    name: <instance>-backup
+    namespace: <instance namespace>
+----
+
++
+The parameters are immutable and the driver uses them to find the backend. Copy them
+exactly.
+
+. An admin sets the field on the policy. The reagent charts never render it:
+
++
+[source,console]
+----
+kubectl -n <instance namespace> patch backuppolicy <instance> \
+  --type=merge -p '{"spec":{"existingBucketName":"<instance>-backup-restored"}}'
+----
+
++
+Do this before the policy first reconciles. If the claim already exists, delete it and let
+ampulla recreate it: the field cannot be added to a claim after creation. If a chart upgrade
+later removes the field, re-apply the patch. Ampulla's CRD aggregates into the `edit` role,
+so this is a process rule, not a hard RBAC gate.
+
+. Verify:
+
++
+[source,console]
+----
+kubectl -n <namespace> get backuppolicy <instance> -o jsonpath='{.status}'
+kubectl get bucket <instance>-backup-restored -o jsonpath='{.spec.bucketClaimRef}'
+----
+
++
+The policy is `Ready` on the old backend bucket. COSI mints fresh credentials for the new
+claim. k8up reads the restored password and sees the old snapshots.
+
+[#copy-path]
+== If the driver cannot import a bucket
+
+Not every COSI driver implements `DriverGetBucket`. COSI v1alpha2 is still experimental, so
+this may change. When the driver cannot import the backend, copy the objects into the new
+bucket instead. This works for a restic repository and for a service that writes its own
+backups in `BucketOnly` mode.
+
+The old COSI key may not survive. COSI revokes it when the `BucketAccess` is deleted. Ask
+the storage admin for one key that can read the old bucket and write to the new one.
+
+. Stop the clock on the old bucket. The janitor must not delete it during the copy:
+
++
+[source,console]
+----
+kubectl label bucket <old Bucket> ampulla.helmetica.io/deletion-retention-
+----
+
+. Recreate the instance, or restore its namespace from the cluster backup. Let the new
+  policy create a new bucket and become `Ready`. For a restic policy, copy the repository
+  password Secret into the namespace before the policy first reconciles. The copied
+  repository keeps its old password. For `BucketOnly`, restore whatever credentials the
+  service's own backup tool needs.
+
+. Get the endpoint and the S3 bucket names. The new policy's status has its own. For the
+  old bucket, read the name from the `Bucket` status:
+
++
+[source,console]
+----
+kubectl -n <namespace> get backuppolicy <instance> -o jsonpath='{.status.endpoint}{"\n"}{.status.bucket}{"\n"}'
+kubectl get bucket <old Bucket> -o jsonpath='{.status.bucketInfo.COSI_S3_BUCKET_ID}{"\n"}'
+----
+
+. Stop the service, or pause its backup job. It must not write to the new bucket during the
+  copy.
+
+. Configure rclone with two S3 remotes. One remote reads the old bucket. The other writes to
+  the new bucket. Both use the key from the storage admin.
+
++
+[source,ini]
+----
+[old]
+type = s3
+provider = Other
+endpoint = <endpoint>
+region = <region>
+access_key_id = <key id>
+secret_access_key = <secret key>
+force_path_style = true
+
+[new]
+type = s3
+provider = Other
+endpoint = <endpoint>
+region = <region>
+access_key_id = <key id>
+secret_access_key = <secret key>
+force_path_style = true
+----
+
++
+Set `force_path_style` only if the endpoint uses path-style addressing.
+
+. Copy the objects:
+
++
+[source,console]
+----
+rclone copy old:<old bucket name> new:<new bucket name> --progress
+----
+
++
+`rclone copy` adds objects, and overwrites objects with the same name. It does not delete
+objects that exist only in the new bucket. Use `rclone sync` if you need an exact copy and
+accept that it deletes those objects.
+
+. Verify. For a restic policy, run `restic snapshots` against the new bucket with the
+  restored password. For `BucketOnly`, check that the service's own backup tool lists the
+  old backups.
+
+Start the service again. The next backup continues from the copied data.
+
+NOTE: On the garage driver, a `GarageKey` with `bucketPermissions` for the retained
+`GarageBucket` gives the read access. See the garage operator documentation.
